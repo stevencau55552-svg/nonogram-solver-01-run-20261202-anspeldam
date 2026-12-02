@@ -592,7 +592,7 @@ function isValid(grid, W, H, rowClues, colClues) {
 
 function solveInstance(W, H, rowClues, colClues) {
   const area = W * H;
-  const budget = 400000 + area * 30000;
+  const budget = 400000 + area * 12000;
   const work = { units: 0, over: false, nodes: 0, nodeCap: Infinity, capped: false };
   const grid = new Uint8Array(area);
   if (!propagate(grid, W, H, rowClues, colClues, work, budget, null, null)) return grid;
