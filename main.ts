@@ -158,11 +158,17 @@ function lineSolve(line, n, clues, changed, work) {
   return true;
 }
 
-// Alternating row/column line solving until a fixpoint. Returns false on
-// contradiction, or when the work budget is exhausted (work.over set).
-function propagate(grid, W, H, rowClues, colClues, work, budget) {
-  const rowDirty = new Uint8Array(H).fill(1);
-  const colDirty = new Uint8Array(W).fill(1);
+// Alternating row/column line solving until a fixpoint. initRows /
+// initCols list the lines to start from (null = all lines); only lines
+// whose cells changed are re-solved. Returns false on contradiction, or
+// when the work budget is exhausted (work.over set).
+function propagate(grid, W, H, rowClues, colClues, work, budget, initRows, initCols) {
+  const rowDirty = new Uint8Array(H);
+  const colDirty = new Uint8Array(W);
+  if (initRows === null) rowDirty.fill(1);
+  else for (const r of initRows) rowDirty[r] = 1;
+  if (initCols === null) colDirty.fill(1);
+  else for (const c of initCols) colDirty[c] = 1;
   const line = new Uint8Array(Math.max(W, H));
   const changed = [];
   let anyDirty = true;
@@ -239,35 +245,43 @@ function probe(grid, W, H, rowClues, colClues, work, budget) {
     cells.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
     for (const [, idx] of cells) {
       if (grid[idx] !== 0) continue;
+      const r = Math.floor(idx / W);
+      const c = idx % W;
       const g1 = grid.slice();
       g1[idx] = 1;
-      const ok1 = propagate(g1, W, H, rowClues, colClues, work, budget);
+      const ok1 = propagate(g1, W, H, rowClues, colClues, work, budget, [r], [c]);
       if (work.over) return true;
       if (!ok1) {
         grid[idx] = 2;
-        if (!propagate(grid, W, H, rowClues, colClues, work, budget)) return false;
+        if (!propagate(grid, W, H, rowClues, colClues, work, budget, [r], [c])) return false;
         progress = true;
         continue;
       }
       const g2 = grid.slice();
       g2[idx] = 2;
-      const ok2 = propagate(g2, W, H, rowClues, colClues, work, budget);
+      const ok2 = propagate(g2, W, H, rowClues, colClues, work, budget, [r], [c]);
       if (work.over) return true;
       if (!ok2) {
         grid[idx] = 1;
-        if (!propagate(grid, W, H, rowClues, colClues, work, budget)) return false;
+        if (!propagate(grid, W, H, rowClues, colClues, work, budget, [r], [c])) return false;
         progress = true;
         continue;
       }
-      let inter = false;
+      const rowsSet = new Set();
+      const colsSet = new Set();
       for (let i = 0; i < grid.length; i++) {
         if (grid[i] === 0 && g1[i] !== 0 && g1[i] === g2[i]) {
           grid[i] = g1[i];
-          inter = true;
+          rowsSet.add(Math.floor(i / W));
+          colsSet.add(i % W);
         }
       }
-      if (inter) {
-        if (!propagate(grid, W, H, rowClues, colClues, work, budget)) return false;
+      if (rowsSet.size > 0) {
+        if (
+          !propagate(grid, W, H, rowClues, colClues, work, budget, [...rowsSet], [...colsSet])
+        ) {
+          return false;
+        }
         progress = true;
       }
     }
@@ -366,40 +380,46 @@ function enumPlacements(line, n, clues, cap) {
 }
 
 // Depth-first search: propagate, then branch on the whole placements of
-// the line with the fewest valid placements. When every line is too
-// loose for that, fall back to branching on the most constrained cell.
-function search(grid, W, H, rowClues, colClues, work, budget) {
-  if (!propagate(grid, W, H, rowClues, colClues, work, budget)) return null;
+// the line with the fewest valid placements (counted for the dozen most
+// constrained lines). When every candidate line is too loose for that,
+// fall back to branching on the most constrained cell. initRows /
+// initCols seed the entry propagation with the lines the parent changed.
+function search(grid, W, H, rowClues, colClues, work, budget, initRows, initCols) {
+  if (!propagate(grid, W, H, rowClues, colClues, work, budget, initRows, initCols)) return null;
   const { rowU, colU, total } = countUnknowns(grid, W, H);
   if (total === 0) return grid;
 
   const line = new Uint8Array(Math.max(W, H));
+  const cand = [];
+  for (let r = 0; r < H; r++) if (rowU[r] > 0) cand.push({ isRow: true, idx: r, unknowns: rowU[r] });
+  for (let c = 0; c < W; c++) if (colU[c] > 0) cand.push({ isRow: false, idx: c, unknowns: colU[c] });
+  cand.sort(
+    (a, b) =>
+      a.unknowns - b.unknowns || (a.isRow === b.isRow ? a.idx - b.idx : a.isRow ? -1 : 1),
+  );
   let best = null;
-  for (let r = 0; r < H; r++) {
-    if (rowU[r] === 0) continue;
-    for (let c = 0; c < W; c++) line[c] = grid[r * W + c];
-    const cnt = countPlacements(line, W, rowClues[r], 100000, work);
+  const evalLimit = Math.min(cand.length, 12);
+  for (let i = 0; i < evalLimit; i++) {
+    const cd = cand[i];
+    if (cd.isRow) {
+      for (let c = 0; c < W; c++) line[c] = grid[cd.idx * W + c];
+    } else {
+      for (let r = 0; r < H; r++) line[r] = grid[r * W + cd.idx];
+    }
+    const cnt = countPlacements(
+      line,
+      cd.isRow ? W : H,
+      cd.isRow ? rowClues[cd.idx] : colClues[cd.idx],
+      100000,
+      work,
+    );
     if (work.units > budget) {
       work.over = true;
       return null;
     }
     if (cnt === 0) return null;
-    if (!best || cnt < best.count || (cnt === best.count && rowU[r] < best.unknowns)) {
-      best = { isRow: true, idx: r, count: cnt, unknowns: rowU[r] };
-    }
-  }
-  for (let c = 0; c < W; c++) {
-    if (colU[c] === 0) continue;
-    for (let r = 0; r < H; r++) line[r] = grid[r * W + c];
-    const cnt = countPlacements(line, H, colClues[c], 100000, work);
-    if (work.units > budget) {
-      work.over = true;
-      return null;
-    }
-    if (cnt === 0) return null;
-    if (!best || cnt < best.count || (cnt === best.count && colU[c] < best.unknowns)) {
-      best = { isRow: false, idx: c, count: cnt, unknowns: colU[c] };
-    }
+    if (!best || cnt < best.count) best = { ...cd, count: cnt };
+    if (best.count <= 16) break;
   }
 
   if (best.count <= 4000) {
@@ -418,12 +438,21 @@ function search(grid, W, H, rowClues, colClues, work, budget) {
     work.units += placements.length * n;
     for (const pl of placements) {
       const g2 = grid.slice();
+      const changedPerp = [];
       if (best.isRow) {
-        for (let c = 0; c < W; c++) g2[best.idx * W + c] = pl[c];
+        for (let c = 0; c < W; c++) {
+          if (g2[best.idx * W + c] === 0) changedPerp.push(c);
+          g2[best.idx * W + c] = pl[c];
+        }
       } else {
-        for (let r = 0; r < H; r++) g2[r * W + best.idx] = pl[r];
+        for (let r = 0; r < H; r++) {
+          if (g2[r * W + best.idx] === 0) changedPerp.push(r);
+          g2[r * W + best.idx] = pl[r];
+        }
       }
-      const res = search(g2, W, H, rowClues, colClues, work, budget);
+      const res = best.isRow
+        ? search(g2, W, H, rowClues, colClues, work, budget, [], changedPerp)
+        : search(g2, W, H, rowClues, colClues, work, budget, changedPerp, []);
       if (res) return res;
       if (work.over) return null;
     }
@@ -443,10 +472,12 @@ function search(grid, W, H, rowClues, colClues, work, budget) {
       }
     }
   }
+  const br = Math.floor(bestIdx / W);
+  const bc = bestIdx % W;
   for (const v of [1, 2]) {
     const g2 = grid.slice();
     g2[bestIdx] = v;
-    const res = search(g2, W, H, rowClues, colClues, work, budget);
+    const res = search(g2, W, H, rowClues, colClues, work, budget, [br], [bc]);
     if (res) return res;
     if (work.over) return null;
   }
@@ -490,12 +521,12 @@ function solveInstance(W, H, rowClues, colClues) {
   const budget = 400000 + area * 12000;
   const work = { units: 0, over: false };
   const grid = new Uint8Array(area);
-  if (!propagate(grid, W, H, rowClues, colClues, work, budget)) return grid;
+  if (!propagate(grid, W, H, rowClues, colClues, work, budget, null, null)) return grid;
   // Probing gets a share of the budget; the rest is reserved for search.
   const probeLimit = work.units + Math.floor(budget * 0.35);
   if (!probe(grid, W, H, rowClues, colClues, work, probeLimit)) return grid;
   if (work.units <= budget) work.over = false;
-  const solved = search(grid, W, H, rowClues, colClues, work, budget);
+  const solved = search(grid, W, H, rowClues, colClues, work, budget, null, null);
   if (solved && isValid(solved, W, H, rowClues, colClues)) return solved;
   // Fall back to the propagated + probed root grid (unknowns become '.').
   return grid;
