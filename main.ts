@@ -592,12 +592,13 @@ function isValid(grid, W, H, rowClues, colClues) {
 
 function solveInstance(W, H, rowClues, colClues) {
   const area = W * H;
-  const budget = 400000 + area * 12000;
+  const budget = 400000 + area * 42000;
   const work = { units: 0, over: false, nodes: 0, nodeCap: Infinity, capped: false };
   const grid = new Uint8Array(area);
   if (!propagate(grid, W, H, rowClues, colClues, work, budget, null, null)) return grid;
-  // Probing gets a share of the budget; the rest is reserved for search.
-  const probeLimit = work.units + Math.floor(budget * 0.2);
+  // Probing gets the largest share of the budget: on mid-size puzzles it
+  // routinely forces nearly every cell, leaving only a trivial search.
+  const probeLimit = work.units + Math.floor(budget * 0.55);
   if (!probe(grid, W, H, rowClues, colClues, work, probeLimit)) return grid;
   if (work.units <= budget) work.over = false;
   if (countUnknowns(grid, W, H).total === 0) return grid;
@@ -610,7 +611,7 @@ function solveInstance(W, H, rowClues, colClues) {
       (Math.imul(W, 1000003) ^ Math.imul(H, 9176) ^ Math.imul(restart + 1, 2654435761)) >>> 0;
     const rng = mulberry32(seed);
     work.nodes = 0;
-    work.nodeCap = 150 + restart * 100;
+    work.nodeCap = 400 + restart * 400;
     work.capped = false;
     const g = grid.slice();
     const solved = search(g, W, H, rowClues, colClues, work, budget, null, null, rng);
