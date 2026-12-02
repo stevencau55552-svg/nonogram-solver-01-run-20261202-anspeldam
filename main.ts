@@ -1,8 +1,10 @@
 // Nonogram solver: complete line solving (DP over block placements),
-// alternating row/column propagation to a fixpoint, then depth-first
-// search with propagation at every node. The search budget is counted in
-// work units (line-solve cells), never by the clock, so two executions
-// on the same set write identical bytes.
+// alternating row/column propagation to a fixpoint, probing (try each
+// unknown cell both ways; contradictions and common deductions force
+// values), then depth-first search branching on the whole placements of
+// the line with the fewest valid placements. The search budget is
+// counted in work units (line-solve cells), never by the clock, so two
+// executions on the same set write identical bytes.
 //
 // Input:  /input/<id>/puzzle.txt   ("W H", then H row clues, then W column clues)
 // Output: /output/<id>/solution.txt (H lines of W '#' / '.' characters)
@@ -273,17 +275,161 @@ function probe(grid, W, H, rowClues, colClues, work, budget) {
   return true;
 }
 
-// Depth-first search: propagate (plus probing near the root), then branch
-// on the unknown cell in the most constrained line (fewest unknowns in
-// its row plus column).
-function search(grid, W, H, rowClues, colClues, work, budget, depth) {
-  if (!propagate(grid, W, H, rowClues, colClues, work, budget)) return null;
-  if (depth <= 1) {
-    if (!probe(grid, W, H, rowClues, colClues, work, budget)) return null;
-    if (work.over) return null;
+// Count the placements of a line's blocks consistent with its known
+// cells, capped at cap. Same DP shape as lineSolve, counting instead of
+// boolean reachability.
+function countPlacements(line, n, clues, cap, work) {
+  const k = clues.length;
+  work.units += n * (k + 1) + n;
+  const fillable = new Uint8Array(n);
+  const emptyable = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    fillable[i] = line[i] !== 2 ? 1 : 0;
+    emptyable[i] = line[i] !== 1 ? 1 : 0;
   }
+  const pf = new Int32Array(n + 1);
+  for (let i = 0; i < n; i++) pf[i + 1] = pf[i] + fillable[i];
+  const allFill = (s, e) => pf[e] - pf[s] === e - s;
+  const W1 = k + 1;
+  const C = new Float64Array((n + 1) * W1);
+  C[0] = 1;
+  for (let i = 0; i <= n; i++) {
+    for (let j = 0; j <= k; j++) {
+      if (i === 0 && j === 0) continue;
+      let v = 0;
+      if (j === 0) {
+        if (i > 0 && emptyable[i - 1]) v = C[(i - 1) * W1];
+      } else {
+        if (i > 0 && emptyable[i - 1]) v += C[(i - 1) * W1 + j];
+        const s = i - clues[j - 1];
+        if (s >= 0 && allFill(s, i)) {
+          if (s === 0) v += C[j - 1];
+          else if (emptyable[s - 1]) v += C[(s - 1) * W1 + (j - 1)];
+        }
+      }
+      C[i * W1 + j] = v > cap ? cap : v;
+    }
+  }
+  return C[n * W1 + k];
+}
+
+// Enumerate a line's valid placements (each a Uint8Array of 1/2),
+// leftmost first, stopping at cap placements.
+function enumPlacements(line, n, clues, cap) {
+  const k = clues.length;
+  const out = [];
+  const cur = new Uint8Array(n);
+  const suffixMin = new Int32Array(k + 1);
+  for (let j = k - 1; j >= 0; j--) suffixMin[j] = suffixMin[j + 1] + clues[j] + (j < k - 1 ? 1 : 0);
+  function rec(j, pos) {
+    if (out.length >= cap) return;
+    if (j === k) {
+      for (let i = pos; i < n; i++) {
+        if (line[i] === 1) return;
+        cur[i] = 2;
+      }
+      out.push(cur.slice());
+      return;
+    }
+    const b = clues[j];
+    for (let s = pos; s + suffixMin[j] <= n; s++) {
+      let ok = true;
+      for (let i = pos; i < s; i++) {
+        if (line[i] === 1) {
+          ok = false;
+          break;
+        }
+        cur[i] = 2;
+      }
+      if (!ok) break;
+      for (let i = s; i < s + b; i++) {
+        if (line[i] === 2) {
+          ok = false;
+          break;
+        }
+        cur[i] = 1;
+      }
+      if (!ok) continue;
+      const e = s + b;
+      if (e < n) {
+        if (line[e] === 1) continue;
+        cur[e] = 2;
+        rec(j + 1, e + 1);
+      } else {
+        rec(j + 1, e);
+      }
+      if (out.length >= cap) return;
+    }
+  }
+  rec(0, 0);
+  return out;
+}
+
+// Depth-first search: propagate, then branch on the whole placements of
+// the line with the fewest valid placements. When every line is too
+// loose for that, fall back to branching on the most constrained cell.
+function search(grid, W, H, rowClues, colClues, work, budget) {
+  if (!propagate(grid, W, H, rowClues, colClues, work, budget)) return null;
   const { rowU, colU, total } = countUnknowns(grid, W, H);
   if (total === 0) return grid;
+
+  const line = new Uint8Array(Math.max(W, H));
+  let best = null;
+  for (let r = 0; r < H; r++) {
+    if (rowU[r] === 0) continue;
+    for (let c = 0; c < W; c++) line[c] = grid[r * W + c];
+    const cnt = countPlacements(line, W, rowClues[r], 100000, work);
+    if (work.units > budget) {
+      work.over = true;
+      return null;
+    }
+    if (cnt === 0) return null;
+    if (!best || cnt < best.count || (cnt === best.count && rowU[r] < best.unknowns)) {
+      best = { isRow: true, idx: r, count: cnt, unknowns: rowU[r] };
+    }
+  }
+  for (let c = 0; c < W; c++) {
+    if (colU[c] === 0) continue;
+    for (let r = 0; r < H; r++) line[r] = grid[r * W + c];
+    const cnt = countPlacements(line, H, colClues[c], 100000, work);
+    if (work.units > budget) {
+      work.over = true;
+      return null;
+    }
+    if (cnt === 0) return null;
+    if (!best || cnt < best.count || (cnt === best.count && colU[c] < best.unknowns)) {
+      best = { isRow: false, idx: c, count: cnt, unknowns: colU[c] };
+    }
+  }
+
+  if (best.count <= 4000) {
+    const n = best.isRow ? W : H;
+    if (best.isRow) {
+      for (let c = 0; c < W; c++) line[c] = grid[best.idx * W + c];
+    } else {
+      for (let r = 0; r < H; r++) line[r] = grid[r * W + best.idx];
+    }
+    const placements = enumPlacements(
+      line,
+      n,
+      best.isRow ? rowClues[best.idx] : colClues[best.idx],
+      4000,
+    );
+    work.units += placements.length * n;
+    for (const pl of placements) {
+      const g2 = grid.slice();
+      if (best.isRow) {
+        for (let c = 0; c < W; c++) g2[best.idx * W + c] = pl[c];
+      } else {
+        for (let r = 0; r < H; r++) g2[r * W + best.idx] = pl[r];
+      }
+      const res = search(g2, W, H, rowClues, colClues, work, budget);
+      if (res) return res;
+      if (work.over) return null;
+    }
+    return null;
+  }
+
   let bestIdx = -1;
   let bestScore = Infinity;
   for (let r = 0; r < H; r++) {
@@ -300,7 +446,7 @@ function search(grid, W, H, rowClues, colClues, work, budget, depth) {
   for (const v of [1, 2]) {
     const g2 = grid.slice();
     g2[bestIdx] = v;
-    const res = search(g2, W, H, rowClues, colClues, work, budget, depth + 1);
+    const res = search(g2, W, H, rowClues, colClues, work, budget);
     if (res) return res;
     if (work.over) return null;
   }
@@ -344,13 +490,15 @@ function solveInstance(W, H, rowClues, colClues) {
   const budget = 400000 + area * 12000;
   const work = { units: 0, over: false };
   const grid = new Uint8Array(area);
-  const solved = search(grid, W, H, rowClues, colClues, work, budget, 0);
+  if (!propagate(grid, W, H, rowClues, colClues, work, budget)) return grid;
+  // Probing gets a share of the budget; the rest is reserved for search.
+  const probeLimit = work.units + Math.floor(budget * 0.35);
+  if (!probe(grid, W, H, rowClues, colClues, work, probeLimit)) return grid;
+  if (work.units <= budget) work.over = false;
+  const solved = search(grid, W, H, rowClues, colClues, work, budget);
   if (solved && isValid(solved, W, H, rowClues, colClues)) return solved;
-  // Fall back to the root propagation result (unknowns become '.').
-  const root = new Uint8Array(area);
-  const work2 = { units: 0, over: false };
-  propagate(root, W, H, rowClues, colClues, work2, budget);
-  return root;
+  // Fall back to the propagated + probed root grid (unknowns become '.').
+  return grid;
 }
 
 function render(grid, W, H) {
