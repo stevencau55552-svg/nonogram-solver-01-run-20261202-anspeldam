@@ -693,7 +693,10 @@ function isValid(grid, W, H, rowClues, colClues) {
 
 function solveInstance(W, H, rowClues, colClues) {
   const area = W * H;
-  const budget = 400000 + area * 42000;
+  // Work budget (no wall clock): full rate up to the 40-50 class, reduced
+  // marginal rate for the largest puzzles so total runtime stays bounded
+  // with a wide margin under the 60s wall even on a slower sandbox CPU.
+  const budget = 400000 + Math.min(area, 2600) * 42000 + Math.max(0, area - 2600) * 20000;
   const work = { units: 0, over: false, nodes: 0, nodeCap: Infinity, capped: false };
   const grid = new Uint8Array(area);
   if (!propagate(grid, W, H, rowClues, colClues, work, budget, null, null)) return grid;
