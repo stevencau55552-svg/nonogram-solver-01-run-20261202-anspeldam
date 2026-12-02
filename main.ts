@@ -410,12 +410,83 @@ function enumPlacements(line, n, clues, cap, rng) {
   return out;
 }
 
+// Per-cell marginal P(filled) for a line: forward-backward counting DP
+// over block placements (float counts). Used to pick the most confident
+// cell to branch on when a line has too many placements to enumerate.
+function lineMarginals(line, n, clues, work) {
+  const k = clues.length;
+  work.units += n * (k + 1) + n;
+  const fillable = new Uint8Array(n);
+  const emptyable = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    fillable[i] = line[i] !== 2 ? 1 : 0;
+    emptyable[i] = line[i] !== 1 ? 1 : 0;
+  }
+  const pf = new Int32Array(n + 1);
+  for (let i = 0; i < n; i++) pf[i + 1] = pf[i] + fillable[i];
+  const allFill = (s, e) => pf[e] - pf[s] === e - s;
+  const W1 = k + 1;
+  const F = new Float64Array((n + 1) * W1);
+  F[0] = 1;
+  for (let i = 0; i <= n; i++) {
+    for (let j = 0; j <= k; j++) {
+      if (i === 0 && j === 0) continue;
+      let v = 0;
+      if (i > 0 && emptyable[i - 1]) v += F[(i - 1) * W1 + j];
+      if (j > 0) {
+        const s = i - clues[j - 1];
+        if (s >= 0 && allFill(s, i)) {
+          if (s === 0) v += F[j - 1];
+          else if (emptyable[s - 1]) v += F[(s - 1) * W1 + (j - 1)];
+        }
+      }
+      F[i * W1 + j] = v;
+    }
+  }
+  const total = F[n * W1 + k];
+  const B = new Float64Array((n + 1) * W1);
+  B[n * W1 + k] = 1;
+  for (let i = n; i >= 0; i--) {
+    for (let j = k; j >= 0; j--) {
+      if (i === n && j === k) continue;
+      let v = 0;
+      if (i < n && emptyable[i]) v += B[(i + 1) * W1 + j];
+      if (j < k) {
+        const e = i + clues[j];
+        if (e <= n && allFill(i, e)) {
+          if (e === n) v += B[n * W1 + (j + 1)];
+          else if (emptyable[e]) v += B[(e + 1) * W1 + (j + 1)];
+        }
+      }
+      B[i * W1 + j] = v;
+    }
+  }
+  const fillCount = new Float64Array(n);
+  for (let j = 0; j < k; j++) {
+    const b = clues[j];
+    for (let s = 0; s + b <= n; s++) {
+      const e = s + b;
+      if (!allFill(s, e)) continue;
+      const pre = s === 0 ? F[j] : emptyable[s - 1] ? F[(s - 1) * W1 + j] : 0;
+      if (!pre) continue;
+      const suf = e === n ? B[n * W1 + (j + 1)] : emptyable[e] ? B[(e + 1) * W1 + (j + 1)] : 0;
+      if (!suf) continue;
+      const w = pre * suf;
+      for (let c = s; c < e; c++) fillCount[c] += w;
+    }
+  }
+  const out = new Float64Array(n);
+  for (let c = 0; c < n; c++) out[c] = total > 0 ? fillCount[c] / total : 0.5;
+  return out;
+}
+
 // Depth-first search with restarts: propagate, then branch on the whole
 // placements of the line with the fewest valid placements (counted for
 // the dozen most constrained lines). Tight lines are branched over all
-// their placements (shuffled); loose lines over a randomized sample, so
-// a restart with a new seed explores different placements. A per-restart
-// node cap (work.nodeCap) aborts a restart that is going nowhere.
+// their placements (shuffled); loose lines (too many placements to
+// enumerate) branch on their single most confident cell instead, by
+// placement marginals, likely value first. A per-restart node cap
+// (work.nodeCap) aborts a restart that is going nowhere.
 // initRows / initCols seed the entry propagation with changed lines.
 function search(grid, W, H, rowClues, colClues, work, budget, initRows, initCols, rng) {
   work.nodes++;
@@ -527,13 +598,43 @@ function search(grid, W, H, rowClues, colClues, work, budget, initRows, initCols
     for (let r = 0; r < H; r++) line[r] = grid[r * W + best.idx];
   }
   const clues = best.isRow ? rowClues[best.idx] : colClues[best.idx];
-  let placements;
-  if (best.count <= 4000) {
-    placements = enumPlacements(line, n, clues, 4000, null);
-    shuffle(placements, rng);
-  } else {
-    placements = enumPlacements(line, n, clues, 24, rng);
+  if (best.count > 4000) {
+    // Too many placements to enumerate: branch on the single most
+    // confident unknown cell of this line (by placement marginals),
+    // likely value first. A restart's rng occasionally flips the order.
+    const marg = lineMarginals(line, n, clues, work);
+    if (work.units > budget) {
+      work.over = true;
+      return null;
+    }
+    let pickPos = -1;
+    let pickConf = -1;
+    let pickP = 0.5;
+    for (let i = 0; i < n; i++) {
+      if (line[i] !== 0) continue;
+      const conf = Math.abs(marg[i] - 0.5);
+      if (conf > pickConf) {
+        pickConf = conf;
+        pickPos = i;
+        pickP = marg[i];
+      }
+    }
+    if (pickPos === -1) return null;
+    const r = best.isRow ? best.idx : pickPos;
+    const c = best.isRow ? pickPos : best.idx;
+    const firstVal = pickP >= 0.5 ? 1 : 2;
+    const order = rng && rng() < 0.1 ? [3 - firstVal, firstVal] : [firstVal, 3 - firstVal];
+    for (const v of order) {
+      const g2 = grid.slice();
+      g2[r * W + c] = v;
+      const res = search(g2, W, H, rowClues, colClues, work, budget, [r], [c], rng);
+      if (res) return res;
+      if (work.over || work.capped) return null;
+    }
+    return null;
   }
+  const placements = enumPlacements(line, n, clues, 4000, null);
+  shuffle(placements, rng);
   work.units += placements.length * n;
   for (const pl of placements) {
     const g2 = grid.slice();
