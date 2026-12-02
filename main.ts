@@ -2,9 +2,10 @@
 // alternating row/column propagation to a fixpoint, probing (try each
 // unknown cell both ways; contradictions and common deductions force
 // values), then depth-first search branching on the whole placements of
-// the line with the fewest valid placements. The search budget is
-// counted in work units (line-solve cells), never by the clock, so two
-// executions on the same set write identical bytes.
+// the line with the fewest valid placements, with deterministic
+// randomized restarts (fixed-seed PRNG, growing node caps). The search
+// budget is counted in work units (line-solve cells), never by the
+// clock, so two executions on the same set write identical bytes.
 //
 // Input:  /input/<id>/puzzle.txt   ("W H", then H row clues, then W column clues)
 // Output: /output/<id>/solution.txt (H lines of W '#' / '.' characters)
@@ -15,6 +16,28 @@ const IN = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 // Cell states: 0 unknown, 1 filled, 2 empty.
+
+// Deterministic PRNG (mulberry32) for restart randomization: fixed seeds
+// keep two executions byte-identical.
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function shuffle(arr, rng) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    const t = arr[i];
+    arr[i] = arr[j];
+    arr[j] = t;
+  }
+}
 
 function parsePuzzle(text) {
   const raw = text.split('\n');
@@ -328,8 +351,10 @@ function countPlacements(line, n, clues, cap, work) {
 }
 
 // Enumerate a line's valid placements (each a Uint8Array of 1/2),
-// leftmost first, stopping at cap placements.
-function enumPlacements(line, n, clues, cap) {
+// stopping at cap placements. With an rng, block start positions are
+// tried in shuffled order, so a capped enumeration samples diverse
+// placements instead of only the leftmost ones.
+function enumPlacements(line, n, clues, cap, rng) {
   const k = clues.length;
   const out = [];
   const cur = new Uint8Array(n);
@@ -346,7 +371,10 @@ function enumPlacements(line, n, clues, cap) {
       return;
     }
     const b = clues[j];
-    for (let s = pos; s + suffixMin[j] <= n; s++) {
+    const starts = [];
+    for (let s = pos; s + suffixMin[j] <= n; s++) starts.push(s);
+    if (rng) shuffle(starts, rng);
+    for (const s of starts) {
       let ok = true;
       for (let i = pos; i < s; i++) {
         if (line[i] === 1) {
@@ -355,7 +383,10 @@ function enumPlacements(line, n, clues, cap) {
         }
         cur[i] = 2;
       }
-      if (!ok) break;
+      if (!ok) {
+        if (!rng) break;
+        continue;
+      }
       for (let i = s; i < s + b; i++) {
         if (line[i] === 2) {
           ok = false;
@@ -379,12 +410,19 @@ function enumPlacements(line, n, clues, cap) {
   return out;
 }
 
-// Depth-first search: propagate, then branch on the whole placements of
-// the line with the fewest valid placements (counted for the dozen most
-// constrained lines). When every candidate line is too loose for that,
-// fall back to branching on the most constrained cell. initRows /
-// initCols seed the entry propagation with the lines the parent changed.
-function search(grid, W, H, rowClues, colClues, work, budget, initRows, initCols) {
+// Depth-first search with restarts: propagate, then branch on the whole
+// placements of the line with the fewest valid placements (counted for
+// the dozen most constrained lines). Tight lines are branched over all
+// their placements (shuffled); loose lines over a randomized sample, so
+// a restart with a new seed explores different placements. A per-restart
+// node cap (work.nodeCap) aborts a restart that is going nowhere.
+// initRows / initCols seed the entry propagation with changed lines.
+function search(grid, W, H, rowClues, colClues, work, budget, initRows, initCols, rng) {
+  work.nodes++;
+  if (work.nodes > work.nodeCap) {
+    work.capped = true;
+    return null;
+  }
   if (!propagate(grid, W, H, rowClues, colClues, work, budget, initRows, initCols)) return null;
   const { rowU, colU, total } = countUnknowns(grid, W, H);
   if (total === 0) return grid;
@@ -422,64 +460,40 @@ function search(grid, W, H, rowClues, colClues, work, budget, initRows, initCols
     if (best.count <= 16) break;
   }
 
+  const n = best.isRow ? W : H;
+  if (best.isRow) {
+    for (let c = 0; c < W; c++) line[c] = grid[best.idx * W + c];
+  } else {
+    for (let r = 0; r < H; r++) line[r] = grid[r * W + best.idx];
+  }
+  const clues = best.isRow ? rowClues[best.idx] : colClues[best.idx];
+  let placements;
   if (best.count <= 4000) {
-    const n = best.isRow ? W : H;
-    if (best.isRow) {
-      for (let c = 0; c < W; c++) line[c] = grid[best.idx * W + c];
-    } else {
-      for (let r = 0; r < H; r++) line[r] = grid[r * W + best.idx];
-    }
-    const placements = enumPlacements(
-      line,
-      n,
-      best.isRow ? rowClues[best.idx] : colClues[best.idx],
-      4000,
-    );
-    work.units += placements.length * n;
-    for (const pl of placements) {
-      const g2 = grid.slice();
-      const changedPerp = [];
-      if (best.isRow) {
-        for (let c = 0; c < W; c++) {
-          if (g2[best.idx * W + c] === 0) changedPerp.push(c);
-          g2[best.idx * W + c] = pl[c];
-        }
-      } else {
-        for (let r = 0; r < H; r++) {
-          if (g2[r * W + best.idx] === 0) changedPerp.push(r);
-          g2[r * W + best.idx] = pl[r];
-        }
-      }
-      const res = best.isRow
-        ? search(g2, W, H, rowClues, colClues, work, budget, [], changedPerp)
-        : search(g2, W, H, rowClues, colClues, work, budget, changedPerp, []);
-      if (res) return res;
-      if (work.over) return null;
-    }
-    return null;
+    placements = enumPlacements(line, n, clues, 4000, null);
+    shuffle(placements, rng);
+  } else {
+    placements = enumPlacements(line, n, clues, 24, rng);
   }
-
-  let bestIdx = -1;
-  let bestScore = Infinity;
-  for (let r = 0; r < H; r++) {
-    if (rowU[r] === 0) continue;
-    for (let c = 0; c < W; c++) {
-      if (grid[r * W + c] !== 0) continue;
-      const score = rowU[r] + colU[c];
-      if (score < bestScore) {
-        bestScore = score;
-        bestIdx = r * W + c;
-      }
-    }
-  }
-  const br = Math.floor(bestIdx / W);
-  const bc = bestIdx % W;
-  for (const v of [1, 2]) {
+  work.units += placements.length * n;
+  for (const pl of placements) {
     const g2 = grid.slice();
-    g2[bestIdx] = v;
-    const res = search(g2, W, H, rowClues, colClues, work, budget, [br], [bc]);
+    const changedPerp = [];
+    if (best.isRow) {
+      for (let c = 0; c < W; c++) {
+        if (g2[best.idx * W + c] === 0) changedPerp.push(c);
+        g2[best.idx * W + c] = pl[c];
+      }
+    } else {
+      for (let r = 0; r < H; r++) {
+        if (g2[r * W + best.idx] === 0) changedPerp.push(r);
+        g2[r * W + best.idx] = pl[r];
+      }
+    }
+    const res = best.isRow
+      ? search(g2, W, H, rowClues, colClues, work, budget, [], changedPerp, rng)
+      : search(g2, W, H, rowClues, colClues, work, budget, changedPerp, [], rng);
     if (res) return res;
-    if (work.over) return null;
+    if (work.over || work.capped) return null;
   }
   return null;
 }
@@ -519,15 +533,29 @@ function isValid(grid, W, H, rowClues, colClues) {
 function solveInstance(W, H, rowClues, colClues) {
   const area = W * H;
   const budget = 400000 + area * 12000;
-  const work = { units: 0, over: false };
+  const work = { units: 0, over: false, nodes: 0, nodeCap: Infinity, capped: false };
   const grid = new Uint8Array(area);
   if (!propagate(grid, W, H, rowClues, colClues, work, budget, null, null)) return grid;
   // Probing gets a share of the budget; the rest is reserved for search.
-  const probeLimit = work.units + Math.floor(budget * 0.35);
+  const probeLimit = work.units + Math.floor(budget * 0.2);
   if (!probe(grid, W, H, rowClues, colClues, work, probeLimit)) return grid;
   if (work.units <= budget) work.over = false;
-  const solved = search(grid, W, H, rowClues, colClues, work, budget, null, null);
-  if (solved && isValid(solved, W, H, rowClues, colClues)) return solved;
+  if (countUnknowns(grid, W, H).total === 0) return grid;
+  // Randomized restarts: each restart re-seeds the PRNG (deterministic
+  // in W, H and the restart index) and gets a growing node cap.
+  for (let restart = 0; ; restart++) {
+    const seed =
+      (Math.imul(W, 1000003) ^ Math.imul(H, 9176) ^ Math.imul(restart + 1, 2654435761)) >>> 0;
+    const rng = mulberry32(seed);
+    work.nodes = 0;
+    work.nodeCap = 250 + restart * 250;
+    work.capped = false;
+    const g = grid.slice();
+    const solved = search(g, W, H, rowClues, colClues, work, budget, null, null, rng);
+    if (solved && isValid(solved, W, H, rowClues, colClues)) return solved;
+    if (work.over) break;
+    if (!work.capped) break;
+  }
   // Fall back to the propagated + probed root grid (unknowns become '.').
   return grid;
 }
