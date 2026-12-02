@@ -1,0 +1,328 @@
+// Nonogram solver: complete line solving (DP over block placements),
+// alternating row/column propagation to a fixpoint, then depth-first
+// search with propagation at every node. The search budget is counted in
+// work units (line-solve cells), never by the clock, so two executions
+// on the same set write identical bytes.
+//
+// Input:  /input/<id>/puzzle.txt   ("W H", then H row clues, then W column clues)
+// Output: /output/<id>/solution.txt (H lines of W '#' / '.' characters)
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+const IN = process.env.MAKEFUN_INPUT_DIR ?? '/input';
+const OUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+
+// Cell states: 0 unknown, 1 filled, 2 empty.
+
+function parsePuzzle(text) {
+  const raw = text.split('\n');
+  let idx = 0;
+  while (idx < raw.length && raw[idx].trim() === '') idx++;
+  const head = raw[idx++].trim().split(/\s+/).map(Number);
+  const W = head[0];
+  const H = head[1];
+  const clues = [];
+  for (let i = 0; i < H + W; i++) {
+    const line = idx + i < raw.length ? raw[idx + i].trim() : '';
+    const blocks = line === ''
+      ? []
+      : line.split(/\s+/).map(Number).filter((x) => x > 0);
+    clues.push(blocks);
+  }
+  return { W, H, rowClues: clues.slice(0, H), colClues: clues.slice(H) };
+}
+
+// Solve one line completely: find every cell that has the same value in
+// all placements of the clue blocks consistent with the known cells.
+// line: Uint8Array(n), mutated in place; changed: array receiving the
+// indices that became known. Returns false on contradiction.
+function lineSolve(line, n, clues, changed, work) {
+  const k = clues.length;
+  work.units += n * (k + 1) + n;
+  const fillable = new Uint8Array(n);
+  const emptyable = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    fillable[i] = line[i] !== 2 ? 1 : 0;
+    emptyable[i] = line[i] !== 1 ? 1 : 0;
+  }
+  const pf = new Int32Array(n + 1);
+  for (let i = 0; i < n; i++) pf[i + 1] = pf[i] + fillable[i];
+  const allFill = (s, e) => pf[e] - pf[s] === e - s;
+
+  const W1 = k + 1;
+  // F[i][j]: first j blocks fit in the first i cells.
+  const F = new Uint8Array((n + 1) * W1);
+  F[0] = 1;
+  for (let i = 0; i <= n; i++) {
+    for (let j = 0; j <= k; j++) {
+      if (i === 0 && j === 0) continue;
+      let v = 0;
+      if (j === 0) {
+        if (i > 0 && F[(i - 1) * W1] && emptyable[i - 1]) v = 1;
+      } else {
+        if (i > 0 && F[(i - 1) * W1 + j] && emptyable[i - 1]) {
+          v = 1;
+        } else {
+          const s = i - clues[j - 1];
+          if (s >= 0 && allFill(s, i)) {
+            if (s === 0) {
+              if (F[j - 1]) v = 1;
+            } else if (emptyable[s - 1] && F[(s - 1) * W1 + (j - 1)]) {
+              v = 1;
+            }
+          }
+        }
+      }
+      F[i * W1 + j] = v;
+    }
+  }
+  if (!F[n * W1 + k]) return false;
+
+  // B[i][j]: blocks j..k-1 fit in cells i..n-1.
+  const B = new Uint8Array((n + 1) * W1);
+  B[n * W1 + k] = 1;
+  for (let i = n; i >= 0; i--) {
+    for (let j = k; j >= 0; j--) {
+      if (i === n && j === k) continue;
+      let v = 0;
+      if (j === k) {
+        if (i < n && emptyable[i] && B[(i + 1) * W1 + k]) v = 1;
+      } else {
+        if (i < n && emptyable[i] && B[(i + 1) * W1 + j]) {
+          v = 1;
+        } else {
+          const e = i + clues[j];
+          if (e <= n && allFill(i, e)) {
+            if (e === n) {
+              if (B[n * W1 + (j + 1)]) v = 1;
+            } else if (emptyable[e] && B[(e + 1) * W1 + (j + 1)]) {
+              v = 1;
+            }
+          }
+        }
+      }
+      B[i * W1 + j] = v;
+    }
+  }
+
+  // Cells that some valid placement fills.
+  const diff = new Int32Array(n + 1);
+  for (let j = 0; j < k; j++) {
+    const b = clues[j];
+    for (let s = 0; s + b <= n; s++) {
+      const e = s + b;
+      if (!allFill(s, e)) continue;
+      const pre = s === 0 ? F[j] : emptyable[s - 1] && F[(s - 1) * W1 + j];
+      if (!pre) continue;
+      const suf = e === n ? B[n * W1 + (j + 1)] : emptyable[e] && B[(e + 1) * W1 + (j + 1)];
+      if (!suf) continue;
+      diff[s]++;
+      diff[e]--;
+    }
+  }
+  const canFill = new Uint8Array(n);
+  let run = 0;
+  for (let c = 0; c < n; c++) {
+    run += diff[c];
+    canFill[c] = run > 0 ? 1 : 0;
+  }
+
+  // Cells that some valid placement leaves empty.
+  const canEmpty = new Uint8Array(n);
+  for (let c = 0; c < n; c++) {
+    if (!emptyable[c]) continue;
+    for (let j = 0; j <= k; j++) {
+      if (F[c * W1 + j] && B[(c + 1) * W1 + j]) {
+        canEmpty[c] = 1;
+        break;
+      }
+    }
+  }
+
+  for (let c = 0; c < n; c++) {
+    if (line[c] !== 0) continue;
+    const f = canFill[c];
+    const e = canEmpty[c];
+    if (f && !e) {
+      line[c] = 1;
+      changed.push(c);
+    } else if (e && !f) {
+      line[c] = 2;
+      changed.push(c);
+    } else if (!f && !e) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Alternating row/column line solving until a fixpoint. Returns false on
+// contradiction, or when the work budget is exhausted (work.over set).
+function propagate(grid, W, H, rowClues, colClues, work, budget) {
+  const rowDirty = new Uint8Array(H).fill(1);
+  const colDirty = new Uint8Array(W).fill(1);
+  const line = new Uint8Array(Math.max(W, H));
+  const changed = [];
+  let anyDirty = true;
+  while (anyDirty) {
+    anyDirty = false;
+    for (let r = 0; r < H; r++) {
+      if (!rowDirty[r]) continue;
+      rowDirty[r] = 0;
+      for (let c = 0; c < W; c++) line[c] = grid[r * W + c];
+      changed.length = 0;
+      if (!lineSolve(line, W, rowClues[r], changed, work)) return false;
+      if (work.units > budget) {
+        work.over = true;
+        return false;
+      }
+      for (const c of changed) {
+        grid[r * W + c] = line[c];
+        colDirty[c] = 1;
+        anyDirty = true;
+      }
+    }
+    for (let c = 0; c < W; c++) {
+      if (!colDirty[c]) continue;
+      colDirty[c] = 0;
+      for (let r = 0; r < H; r++) line[r] = grid[r * W + c];
+      changed.length = 0;
+      if (!lineSolve(line, H, colClues[c], changed, work)) return false;
+      if (work.units > budget) {
+        work.over = true;
+        return false;
+      }
+      for (const r of changed) {
+        grid[r * W + c] = line[r];
+        rowDirty[r] = 1;
+        anyDirty = true;
+      }
+    }
+  }
+  return true;
+}
+
+function countUnknowns(grid, W, H) {
+  const rowU = new Int32Array(H);
+  const colU = new Int32Array(W);
+  let total = 0;
+  for (let r = 0; r < H; r++) {
+    for (let c = 0; c < W; c++) {
+      if (grid[r * W + c] === 0) {
+        rowU[r]++;
+        colU[c]++;
+        total++;
+      }
+    }
+  }
+  return { rowU, colU, total };
+}
+
+// Depth-first search: propagate, then branch on the unknown cell in the
+// most constrained line (fewest unknowns in its row plus column).
+function search(grid, W, H, rowClues, colClues, work, budget) {
+  if (!propagate(grid, W, H, rowClues, colClues, work, budget)) return null;
+  const { rowU, colU, total } = countUnknowns(grid, W, H);
+  if (total === 0) return grid;
+  let bestIdx = -1;
+  let bestScore = Infinity;
+  for (let r = 0; r < H; r++) {
+    if (rowU[r] === 0) continue;
+    for (let c = 0; c < W; c++) {
+      if (grid[r * W + c] !== 0) continue;
+      const score = rowU[r] + colU[c];
+      if (score < bestScore) {
+        bestScore = score;
+        bestIdx = r * W + c;
+      }
+    }
+  }
+  for (const v of [1, 2]) {
+    const g2 = grid.slice();
+    g2[bestIdx] = v;
+    const res = search(g2, W, H, rowClues, colClues, work, budget);
+    if (res) return res;
+    if (work.over) return null;
+  }
+  return null;
+}
+
+function runsOf(cells) {
+  const runs = [];
+  let cur = 0;
+  for (const v of cells) {
+    if (v === 1) cur++;
+    else if (cur > 0) {
+      runs.push(cur);
+      cur = 0;
+    }
+  }
+  if (cur > 0) runs.push(cur);
+  return runs;
+}
+
+function isValid(grid, W, H, rowClues, colClues) {
+  for (let r = 0; r < H; r++) {
+    const row = [];
+    for (let c = 0; c < W; c++) row.push(grid[r * W + c]);
+    const runs = runsOf(row);
+    if (runs.length !== rowClues[r].length) return false;
+    for (let i = 0; i < runs.length; i++) if (runs[i] !== rowClues[r][i]) return false;
+  }
+  for (let c = 0; c < W; c++) {
+    const col = [];
+    for (let r = 0; r < H; r++) col.push(grid[r * W + c]);
+    const runs = runsOf(col);
+    if (runs.length !== colClues[c].length) return false;
+    for (let i = 0; i < runs.length; i++) if (runs[i] !== colClues[c][i]) return false;
+  }
+  return true;
+}
+
+function solveInstance(W, H, rowClues, colClues) {
+  const area = W * H;
+  const budget = 200000 + area * 4000;
+  const work = { units: 0, over: false };
+  const grid = new Uint8Array(area);
+  const solved = search(grid, W, H, rowClues, colClues, work, budget);
+  if (solved && isValid(solved, W, H, rowClues, colClues)) return solved;
+  // Fall back to the root propagation result (unknowns become '.').
+  const root = new Uint8Array(area);
+  const work2 = { units: 0, over: false };
+  propagate(root, W, H, rowClues, colClues, work2, budget);
+  return root;
+}
+
+function render(grid, W, H) {
+  const rows = [];
+  for (let r = 0; r < H; r++) {
+    let s = '';
+    for (let c = 0; c < W; c++) s += grid[r * W + c] === 1 ? '#' : '.';
+    rows.push(s);
+  }
+  return rows.join('\n') + '\n';
+}
+
+for (const id of readdirSync(IN).sort()) {
+  let W = 0;
+  let H = 0;
+  try {
+    const text = readFileSync(join(IN, id, 'puzzle.txt'), 'utf8');
+    const p = parsePuzzle(text);
+    W = p.W;
+    H = p.H;
+    const grid = solveInstance(W, H, p.rowClues, p.colClues);
+    mkdirSync(join(OUT, id), { recursive: true });
+    writeFileSync(join(OUT, id, 'solution.txt'), render(grid, W, H));
+  } catch (err) {
+    if (W > 0 && H > 0) {
+      try {
+        mkdirSync(join(OUT, id), { recursive: true });
+        writeFileSync(
+          join(OUT, id, 'solution.txt'),
+          Array.from({ length: H }, () => '.'.repeat(W)).join('\n') + '\n',
+        );
+      } catch {}
+    }
+  }
+}
