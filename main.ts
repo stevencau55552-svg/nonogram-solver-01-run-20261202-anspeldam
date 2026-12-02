@@ -424,8 +424,68 @@ function search(grid, W, H, rowClues, colClues, work, budget, initRows, initCols
     return null;
   }
   if (!propagate(grid, W, H, rowClues, colClues, work, budget, initRows, initCols)) return null;
-  const { rowU, colU, total } = countUnknowns(grid, W, H);
+  let { rowU, colU, total } = countUnknowns(grid, W, H);
   if (total === 0) return grid;
+
+  // Limited probing on the most constrained line, when it is tight
+  // enough for single-cell assumptions to bite.
+  for (let round = 0; round < 2; round++) {
+    let mIsRow = true;
+    let mIdx = -1;
+    let mU = Infinity;
+    for (let r = 0; r < H; r++) {
+      if (rowU[r] > 0 && rowU[r] < mU) {
+        mU = rowU[r];
+        mIsRow = true;
+        mIdx = r;
+      }
+    }
+    for (let c = 0; c < W; c++) {
+      if (colU[c] > 0 && colU[c] < mU) {
+        mU = colU[c];
+        mIsRow = false;
+        mIdx = c;
+      }
+    }
+    if (mIdx === -1 || mU > 16) break;
+    let progress = false;
+    const cellsInLine = [];
+    if (mIsRow) {
+      for (let c = 0; c < W; c++) if (grid[mIdx * W + c] === 0) cellsInLine.push(mIdx * W + c);
+    } else {
+      for (let r = 0; r < H; r++) if (grid[r * W + mIdx] === 0) cellsInLine.push(r * W + mIdx);
+    }
+    for (const idx of cellsInLine) {
+      if (grid[idx] !== 0) continue;
+      const r = Math.floor(idx / W);
+      const c = idx % W;
+      const g1 = grid.slice();
+      g1[idx] = 1;
+      const ok1 = propagate(g1, W, H, rowClues, colClues, work, budget, [r], [c]);
+      if (work.over) return null;
+      if (!ok1) {
+        grid[idx] = 2;
+        if (!propagate(grid, W, H, rowClues, colClues, work, budget, [r], [c])) return null;
+        progress = true;
+        continue;
+      }
+      const g2 = grid.slice();
+      g2[idx] = 2;
+      const ok2 = propagate(g2, W, H, rowClues, colClues, work, budget, [r], [c]);
+      if (work.over) return null;
+      if (!ok2) {
+        grid[idx] = 1;
+        if (!propagate(grid, W, H, rowClues, colClues, work, budget, [r], [c])) return null;
+        progress = true;
+      }
+    }
+    if (!progress) break;
+    const recount = countUnknowns(grid, W, H);
+    rowU = recount.rowU;
+    colU = recount.colU;
+    total = recount.total;
+    if (total === 0) return grid;
+  }
 
   const line = new Uint8Array(Math.max(W, H));
   const cand = [];
@@ -532,7 +592,7 @@ function isValid(grid, W, H, rowClues, colClues) {
 
 function solveInstance(W, H, rowClues, colClues) {
   const area = W * H;
-  const budget = 400000 + area * 12000;
+  const budget = 400000 + area * 30000;
   const work = { units: 0, over: false, nodes: 0, nodeCap: Infinity, capped: false };
   const grid = new Uint8Array(area);
   if (!propagate(grid, W, H, rowClues, colClues, work, budget, null, null)) return grid;
@@ -542,19 +602,20 @@ function solveInstance(W, H, rowClues, colClues) {
   if (work.units <= budget) work.over = false;
   if (countUnknowns(grid, W, H).total === 0) return grid;
   // Randomized restarts: each restart re-seeds the PRNG (deterministic
-  // in W, H and the restart index) and gets a growing node cap.
-  for (let restart = 0; ; restart++) {
+  // in W, H and the restart index) and gets a growing node cap. A
+  // restart whose sampled branches all fail simply tries again with a
+  // new seed; only the global work budget stops the loop.
+  for (let restart = 0; restart < 300; restart++) {
     const seed =
       (Math.imul(W, 1000003) ^ Math.imul(H, 9176) ^ Math.imul(restart + 1, 2654435761)) >>> 0;
     const rng = mulberry32(seed);
     work.nodes = 0;
-    work.nodeCap = 250 + restart * 250;
+    work.nodeCap = 150 + restart * 100;
     work.capped = false;
     const g = grid.slice();
     const solved = search(g, W, H, rowClues, colClues, work, budget, null, null, rng);
     if (solved && isValid(solved, W, H, rowClues, colClues)) return solved;
     if (work.over) break;
-    if (!work.capped) break;
   }
   // Fall back to the propagated + probed root grid (unknowns become '.').
   return grid;
