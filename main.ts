@@ -218,10 +218,70 @@ function countUnknowns(grid, W, H) {
   return { rowU, colU, total };
 }
 
-// Depth-first search: propagate, then branch on the unknown cell in the
-// most constrained line (fewest unknowns in its row plus column).
-function search(grid, W, H, rowClues, colClues, work, budget) {
+// Probing: for each unknown cell (most constrained lines first), try
+// both values on a copy with full propagation. A contradiction forces
+// the other value; deductions common to both branches are forced too.
+// Mutates grid (assumed already propagated). Returns false on
+// contradiction; stops early, keeping deductions, when the budget ends.
+function probe(grid, W, H, rowClues, colClues, work, budget) {
+  let progress = true;
+  while (progress) {
+    progress = false;
+    const { rowU, colU } = countUnknowns(grid, W, H);
+    const cells = [];
+    for (let r = 0; r < H; r++) {
+      for (let c = 0; c < W; c++) {
+        if (grid[r * W + c] === 0) cells.push([rowU[r] + colU[c], r * W + c]);
+      }
+    }
+    cells.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    for (const [, idx] of cells) {
+      if (grid[idx] !== 0) continue;
+      const g1 = grid.slice();
+      g1[idx] = 1;
+      const ok1 = propagate(g1, W, H, rowClues, colClues, work, budget);
+      if (work.over) return true;
+      if (!ok1) {
+        grid[idx] = 2;
+        if (!propagate(grid, W, H, rowClues, colClues, work, budget)) return false;
+        progress = true;
+        continue;
+      }
+      const g2 = grid.slice();
+      g2[idx] = 2;
+      const ok2 = propagate(g2, W, H, rowClues, colClues, work, budget);
+      if (work.over) return true;
+      if (!ok2) {
+        grid[idx] = 1;
+        if (!propagate(grid, W, H, rowClues, colClues, work, budget)) return false;
+        progress = true;
+        continue;
+      }
+      let inter = false;
+      for (let i = 0; i < grid.length; i++) {
+        if (grid[i] === 0 && g1[i] !== 0 && g1[i] === g2[i]) {
+          grid[i] = g1[i];
+          inter = true;
+        }
+      }
+      if (inter) {
+        if (!propagate(grid, W, H, rowClues, colClues, work, budget)) return false;
+        progress = true;
+      }
+    }
+  }
+  return true;
+}
+
+// Depth-first search: propagate (plus probing near the root), then branch
+// on the unknown cell in the most constrained line (fewest unknowns in
+// its row plus column).
+function search(grid, W, H, rowClues, colClues, work, budget, depth) {
   if (!propagate(grid, W, H, rowClues, colClues, work, budget)) return null;
+  if (depth <= 1) {
+    if (!probe(grid, W, H, rowClues, colClues, work, budget)) return null;
+    if (work.over) return null;
+  }
   const { rowU, colU, total } = countUnknowns(grid, W, H);
   if (total === 0) return grid;
   let bestIdx = -1;
@@ -240,7 +300,7 @@ function search(grid, W, H, rowClues, colClues, work, budget) {
   for (const v of [1, 2]) {
     const g2 = grid.slice();
     g2[bestIdx] = v;
-    const res = search(g2, W, H, rowClues, colClues, work, budget);
+    const res = search(g2, W, H, rowClues, colClues, work, budget, depth + 1);
     if (res) return res;
     if (work.over) return null;
   }
@@ -281,10 +341,10 @@ function isValid(grid, W, H, rowClues, colClues) {
 
 function solveInstance(W, H, rowClues, colClues) {
   const area = W * H;
-  const budget = 200000 + area * 4000;
+  const budget = 400000 + area * 12000;
   const work = { units: 0, over: false };
   const grid = new Uint8Array(area);
-  const solved = search(grid, W, H, rowClues, colClues, work, budget);
+  const solved = search(grid, W, H, rowClues, colClues, work, budget, 0);
   if (solved && isValid(solved, W, H, rowClues, colClues)) return solved;
   // Fall back to the root propagation result (unknowns become '.').
   const root = new Uint8Array(area);
